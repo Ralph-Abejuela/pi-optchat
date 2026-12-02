@@ -45,7 +45,7 @@ Details, errors and join rules: [docs/connected-windows.md](docs/connected-windo
 
 ## How it works
 
-- Every message is logged and becomes one line: a short one (up to 512 bytes) word for word, a longer one summarized by the compactor model to about 512 bytes (up to 640 with the default Summary size tolerance).
+- Every message is logged and becomes one line: a short one (up to 512 bytes) word for word, a tool call or its result as its own head and tail with the call it answers, and any other longer one summarized by the compactor model to about 512 bytes (up to 640 with the default Summary size tolerance). Only leaves that need judgement ask the model, and several of those share one request.
 - Pairs of lines merge into a binary tree of summaries: recent lines cover one message each, older lines cover more.
 - Each turn starts from a fresh context: the memory view (the tree's lines, up to 128,000 bytes), your previous exchange, and your new message.
 - When the view passes 128,000 bytes, lines merge in one batch down to 64,000, so between merges it only grows at the end and each turn reads the last one's view from the cache.

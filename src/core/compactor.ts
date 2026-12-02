@@ -1,11 +1,12 @@
 import type { Api, AssistantMessage, Message, Model, Models, SimpleStreamOptions } from '@earendil-works/pi-ai';
-import { COMPACT, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
-import { bytes, cut, NODE, Refused, type Compressor } from './memory.ts';
+import { COMPACT, compaction, compactionBatch, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
+import { bytes, cut, NODE, Refused, start, type Compression, type Compressor } from './memory.ts';
 import { cachePayload, splitView } from './cache.ts';
 import { ref } from './images.ts';
 
 /** The longest line kept without asking again, unless the host sets its own (Pi's "Summary size tolerance"). */
 export const ACCEPTED_BYTES = NODE * 1.25;
+const BATCH = 8, BATCH_WAIT = 30;
 const WARM_MS = 4 * 60_000; // Anthropic's short cache lives 5 minutes from its last use.
 
 /** Parallel calls can't read a cache entry that isn't written yet, so one call primes a cold prefix and the rest wait until it answers.
@@ -75,7 +76,7 @@ export interface CompressorOptions {
 export function createCompressor({ model: resolve, retryable, onUsage = () => {}, onHeaders, accepted = () => ACCEPTED_BYTES, retryDelays,
   system = COMPACT }: CompressorOptions): Compressor {
   const gate = primeFirst();
-  return async (input, signal) => {
+  const one: Compressor = async (input, signal) => {
     const { model, reasoning: thinking, stream: streamSimple } = resolve();
     // A model without image input gets none, and a short message it can't see more of stays its own line, word for word.
     const short = bytes(input.source) <= NODE;
@@ -83,9 +84,9 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
     if (short && !images.length) return input.source;
     // The images go after the task, so the view stays the cached prefix its sibling compactions share; each follows its name.
     const task = (): Message => ({ role: 'user', timestamp: Date.now(), content: [
+      ...input.context ? [{ type: 'text' as const, text: input.context }] : [],
       // OpenAI joins text blocks with nothing between them, so the task starts its own paragraph after the view.
-      { type: 'text', text: input.context },
-      { type: 'text', text: `\n\n${input.historical ? IMPORT_GUIDANCE + '\n\n' : ''}${compaction({ ...input, images })}` },
+      { type: 'text' as const, text: `${input.context ? '\n\n' : ''}${input.historical ? IMPORT_GUIDANCE + '\n\n' : ''}${compaction({ ...input, images })}` },
       ...images.flatMap(({ name, image }) => [{ type: 'text' as const, text: `\n${ref(name)}` }, image])] });
     let messages: Message[] = [task()];
     const view = splitView(input.context);
@@ -136,4 +137,47 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
     if (!tries.length) throw new Refused('Compactor returned no whole line in 5 tries.');
     return tries.reduce((a, b) => bytes(a) <= bytes(b) ? a : b);
   };
+  type Pending = { input: Compression; signal: AbortSignal; done: (line: string) => void; fail: (error: unknown) => void };
+  const pending: Pending[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const many = async (batch: Pending[]): Promise<string[]> => {
+    const { model, reasoning: thinking, stream: streamSimple } = resolve();
+    const labels = batch.map(({ input }) => `${start(input.part)}+${2 ** input.part.l}`);
+    const task: Message = { role: 'user', timestamp: Date.now(), content: [{ type: 'text',
+      text: compactionBatch(batch.map(({ input }, k) => ({ label: labels[k], source: input.source }))) }] };
+    const reply = await retryTransient(() => streamSimple(model, { systemPrompt: system, messages: [task] }, {
+      sessionId: 'optchat-compactor', transport: 'sse', reasoning: thinking, signal: batch[0].signal,
+      cacheRetention: 'short', onResponse: response => onHeaders?.(response.headers),
+      onPayload: payload => model.api === 'anthropic-messages' ? cachePayload(payload, { end: false }) : payload,
+    }).result(), onUsage, retryable, retryDelays, batch[0].signal);
+    if (reply.stopReason !== 'stop') return [];
+    const found = new Map<string, string>();
+    for (const line of reply.content.filter(c => c.type === 'text').map(c => c.text).join('').split('\n')) {
+      const at = line.indexOf('|');
+      if (at > 0) found.set(line.slice(0, at).trim(), line.slice(at + 1).trim());
+    }
+    return labels.map(label => found.get(label) ?? '');
+  };
+  const flush = () => {
+    clearTimeout(timer); timer = undefined;
+    const batch = pending.splice(0);
+    if (!batch.length) return;
+    if (batch.length === 1) return void one(batch[0].input, batch[0].signal).then(batch[0].done, batch[0].fail);
+    void many(batch).catch(() => []).then(lines => batch.forEach((entry, k) => {
+      const line = lines[k];
+      if (line && bytes(line) <= accepted()) entry.done(line); else void one(entry.input, entry.signal).then(entry.done, entry.fail);
+    }));
+  };
+  const queued = (input: Compression, signal: AbortSignal) => new Promise<string>((done, fail) => {
+    const drop = () => { const at = pending.indexOf(entry); if (at >= 0) pending.splice(at, 1); fail(signal.reason); };
+    const entry: Pending = { input, signal,
+      done: line => { signal.removeEventListener('abort', drop); done(line); },
+      fail: error => { signal.removeEventListener('abort', drop); fail(error); } };
+    signal.addEventListener('abort', drop, { once: true });
+    if (signal.aborted) return drop();
+    pending.push(entry);
+    if (pending.length >= BATCH) flush(); else timer ??= setTimeout(flush, BATCH_WAIT);
+  });
+  return (input, signal) => input.images.length || input.call || input.historical || input.context || bytes(input.source) <= NODE
+    ? one(input, signal) : queued(input, signal);
 }

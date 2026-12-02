@@ -53,7 +53,10 @@ export function cachePayload(payload: unknown, { end: markEnd = true } = {}): un
     for (const block of blocks) view.add(block);
     break;
   }
-  if (!view.size) return payload;
+  if (!view.size) {
+    if (!markEnd) { const end = endBlock(messages); if (end) delete end.cache_control; }
+    return payload;
+  }
   // These marks only: Pi's own system, tool and recent-message marks are dropped.
   for (const section of [payload.system, payload.tools]) {
     if (Array.isArray(section)) for (const item of section) if (record(item)) delete item.cache_control;

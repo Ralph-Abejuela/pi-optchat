@@ -7,6 +7,7 @@ export const VIEW = 128_000;
 export const CAP = 30_000;
 /** The most characters of one message a leaf sends the compactor, so a huge paste can't overflow it; zoom still pages through all of it. */
 export const SOURCE = 100_000;
+const CALL = 160;
 /** The most characters one zoom into a message returns, so a page stays under the tool output CAP instead of losing its middle. */
 export const PAGE = 25_000;
 export const KINDS = ['user', 'talk', 'tool', 'echo', 'note', 'work'] as const;
@@ -45,8 +46,7 @@ const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBO
 export const bytes = (s: string) => encoder.encode(s).length;
 const UNBUILT_BYTES = bytes(UNBUILT);
 export const flat = (s: string) => s.replace(/[\r\n]+/g, ' ');
-/** The first NODE bytes, without a split character at the end. */
-export const cut = (s: string) => decoder.decode(encoder.encode(s).subarray(0, NODE)).replace(/\uFFFD+$/, '');
+export const cut = (s: string, limit = NODE) => decoder.decode(encoder.encode(s).subarray(0, limit)).replace(/\uFFFD+$/, '');
 const lineBytes = (s: string) => bytes(flat(s));
 const notice = (omitted: number) => `\n[${omitted} characters omitted; head and tail retained]\n`;
 const VIEW_OPEN = '<chat>\n';
@@ -344,9 +344,13 @@ export class Memory {
     // Only the images whose names the compactor gets: a huge message's cut middle sends neither.
     const images = part.l === 0 && !this.copiesMemory(part.i) ? await namedImages(this.store, input) : [];
     const short = bytes(source) <= NODE;
+    const kind = part.l === 0 ? this.root[part.i].kind : undefined;
+    const plain = (kind === 'tool' || kind === 'echo') && !images.length;
     let text = source;
-    if (!short || images.length) try {
-      text = (await this.compress({ context: this.compactionView(part), source: input, part, images,
+    if (plain) {
+      if (!short) text = call === undefined ? cap(flat(source), NODE) : cap(`${head(this.root[part.i])}: ${cut(this.text(call), CALL)} -> ${flat(this.text(part.i))}`, NODE);
+    } else if (!short || images.length) try {
+      text = (await this.compress({ context: part.l === 0 ? '' : this.compactionView(part), source: input, part, images,
         historical: this.root.slice(start(part), end(part)).some(entry => !!entry.origin),
         ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal)).trim();
       if (!text) throw new Refused('Compactor returned an empty summary.');

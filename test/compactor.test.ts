@@ -224,6 +224,31 @@ test('rejected images are asked about once more by name only, and an error that 
   assert.equal(down.sent.length, 2);
 });
 
+test('leaves of one batch are one request, each answered with its own line, and a missing one is asked for alone', async () => {
+  const sent: string[] = [], answers = ['1+1|first\n2+1|second'];
+  const compress = coreCompressor({ retryable: () => false, model: () => ({
+    model: { id: 'compactor', name: 'compactor', api: 'openai-completions', provider: 'host', baseUrl: 'https://invalid.local', reasoning: false,
+      input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 1000 },
+    stream: (model, context) => {
+      sent.push(textContent(context.messages[0].content));
+      const stream = createAssistantMessageEventStream(), message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: answers.shift() ?? 'a line' }],
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
+      stream.push({ type: 'done', reason: 'stop', message }); stream.end();
+      return stream;
+    } }) });
+  const leaf = (i: number) => ({ context: '', source: `user: ${'x'.repeat(600)} ${i}`, part: { l: 0, i }, images: [] });
+  const signal = new AbortController().signal;
+  assert.deepEqual(await Promise.all([compress(leaf(1), signal), compress(leaf(2), signal)]), ['first', 'second']);
+  assert.equal(sent.length, 1, 'two leaves, one request');
+  assert.match(sent[0], /<input 1\+1>[^]*<input 2\+1>/);
+  answers.push('3+1|third');
+  assert.deepEqual(await Promise.all([compress(leaf(3), signal), compress(leaf(4), signal)]), ['third', 'a line']);
+  assert.equal(sent.length, 3, 'the line the batch left out is asked for on its own');
+  assert.match(sent[2], /Compaction: compress message 4 /);
+  assert.equal(await compress({ ...leaf(5), context: '<chat>\n</chat>' }, signal), 'a line');
+  assert.match(sent[3], /<chat>\n<\/chat>/, 'a leaf with a view is sent on its own, as before');
+});
+
 test("on Anthropic a leaf's cache marks stay on the view, with the task and its images after them", async t => {
   const bodies: { messages: { content: Record<string, unknown>[] }[] }[] = [];
   t.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {

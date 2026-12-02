@@ -15,7 +15,6 @@ import { splitView, cachePayload } from '../src/core/cache.ts';
 import { logMessage, buildContext } from '../src/transcript.ts';
 import { boundedMessage, placeView } from '../src/core/messages.ts';
 import { Inbox } from '../src/inbox.ts';
-import { compaction } from '../src/core/prompts.ts';
 import { searchPage } from '../src/core/tools.ts';
 import type { ToolResultMessage } from '@earendil-works/pi-ai';
 import type { AssistantMessage, SystemMessage, UserMessage } from '@earendil-works/pi-ai';
@@ -467,35 +466,31 @@ test('a process killed mid-batch resumes the chat view to the same lines as an u
   }
 });
 
-test('compactions get their own view, a quarter of the budget at most, that ends at the node and between its batches only grows', async () => {
+test('a leaf carries only its own source, and a merge the compactions\' view, a quarter of the budget at most, up to the node', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-context-'));
-  const leaves: (Compression & { view: Part[] })[] = [];
-  const memory: Memory = new Memory(dir, async input => { if (!input.part.l) leaves.push({ ...input, view: [...memory.view] }); return 's'.repeat(300); }, () => {}, 32000);
+  const seen: (Compression & { view: Part[] })[] = [];
+  const memory: Memory = new Memory(dir, async input => { seen.push({ ...input, view: [...memory.view] }); return 's'.repeat(300); }, () => {}, 32000);
   try {
     for (let i = 0; i < 400; i++) { memory.append('user', `${i} ${'.'.repeat(600)}`); await memory.settle(AbortSignal.timeout(5000), 'tree'); }
-    let rewrites = 0, previous = '', total = 0, chatBatches = 0;
-    for (const [k, { context, part, view }] of leaves.entries()) {
+    const leaves = seen.filter(({ part }) => !part.l), merges = seen.filter(({ part }) => !!part.l);
+    assert.ok(leaves.length && leaves.every(({ context }) => context === ''), 'a leaf reads its own source, not the chat');
+    let chatBatches = 0, widest = 0;
+    for (const [k, { context, part, view }] of merges.entries()) {
       const lines = context.slice('<chat>\n'.length, -'\n</chat>'.length).split('\n').filter(Boolean);
       assert.ok(lines.every(line => /^\d+\+\d+\|s+$/.test(line)), 'built lines only, under their id+n| heads');
-      if (lines.length) assert.equal(lines.reduce((n, line) => n + Number(line.split(/[+|]/)[1]), 0), part.i, 'the lines tile the chat up to the message');
+      if (lines.length) assert.equal(lines.reduce((n, line) => n + Number(line.split(/[+|]/)[1]), 0), end(part), 'the lines tile the chat up to the node');
       for (const line of lines) {
         const [id, n] = line.split(/[+|]/).map(Number);
         assert.ok(view.some(p => start(p) === id && 2 ** p.l <= n), `${id}+${n} is the chat's view merged further`);
       }
       // A batch that waits on a merge still being built can leave it a line or two over.
       const size = bytes(context);
+      widest = Math.max(widest, size);
       assert.ok(size <= 8000 + 600, `at most a quarter of the budget, not ${size}`);
-      if (part.i > 100) total += size;
-      if (k && view.length < leaves[k - 1].view.length) { chatBatches++; assert.ok(size <= 4000 + 600, `a batch of the chat's view merges it down to an eighth, not ${size}`); }
-      if (!context.startsWith(previous)) rewrites++;
-      previous = context.slice(0, -'</chat>'.length);
+      if (k && view.length < merges[k - 1].view.length) { chatBatches++; assert.ok(size <= 4000 + 600, `a batch of the chat's view merges it down to an eighth, not ${size}`); }
     }
-    assert.ok(memory.view.length > previous.split('\n').length, 'coarser than the chat\'s view');
+    assert.ok(widest > 4000, `a merge near the end reads most of the quarter, not ${widest}`);
     assert.ok(chatBatches >= 2, `${chatBatches} batches of the chat's view`);
-    const mean = total / leaves.filter(c => c.part.i > 100).length;
-    assert.ok(mean > 4000 && mean < 8000, `between an eighth and a quarter of the budget on average, not ${mean}`);
-    // About one batch per 4,000 bytes of new lines (13 messages here), plus one per batch of the chat's view.
-    assert.ok(rewrites >= 20 && rewrites <= 45, `${rewrites} rewrites over ${leaves.length} compactions`);
   } finally { await memory.close(); removeDir(dir); }
 });
 
@@ -508,8 +503,6 @@ test('a message\'s node starts once fewer than 8 lines before it are unbuilt, so
     for (let i = 1; i <= 12; i++) memory.append('user', `${i} ${'.'.repeat(600)}`);
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.deepEqual(calls.slice(1).map(c => c.input.part.i), [1, 2, 3, 4, 5, 6, 7, 8]);
-    const views = calls.slice(1).map(c => c.input.context.replace(/\n<\/chat>$/, ''));
-    assert.ok(views.every((view, k) => !k || view.startsWith(views[k - 1])), 'each view extends the one before, so they share a cached prefix');
     calls[1].release();
     await new Promise(resolve => setTimeout(resolve, 20));
     // The free worker goes to the merge of messages 0 and 1, which ends earlier in the chat than message 9 (#194).
@@ -518,21 +511,6 @@ test('a message\'s node starts once fewer than 8 lines before it are unbuilt, so
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.deepEqual(calls.slice(10).map(c => c.input.part), [{ l: 0, i: 9 }]);
     calls.forEach(c => c.release());
-  } finally { calls.forEach(c => c.release()); await memory.close(); removeDir(dir); }
-});
-
-test('a summary sees the built lines after one still being built, such as an echo\'s own tool call', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'optchat-gaps-'));
-  const calls: { input: Compression; release: () => void }[] = [];
-  const memory = new Memory(dir, input => new Promise(resolve => calls.push({ input, release: () => resolve('s'.repeat(300)) })), () => {});
-  try {
-    memory.append('talk', `reply ${'.'.repeat(600)}`);
-    memory.append('tool', 'read src/memory.ts');
-    memory.append('echo', `contents ${'.'.repeat(600)}`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-    const echo = calls.find(c => c.input.part.i === 2)!.input.context;
-    assert.match(echo, /^0\+1\|\(not summarized yet: zoom it\)$/m);
-    assert.match(echo, /^1\+1\|tool: read src\/memory\.ts$/m);
   } finally { calls.forEach(c => c.release()); await memory.close(); removeDir(dir); }
 });
 
@@ -922,7 +900,7 @@ test('view size counts the flattened text that render emits, for new and reloade
   } finally { await memory.close(); removeDir(dir); }
 });
 
-test("a tool result's summary sees the raw call it answers, paired in order through parallel calls", async () => {
+test('a tool call and its result are their own line, naming the call the result answers', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
   const calls: Compression[] = [];
   const memory = new Memory(dir, async input => { calls.push(input); return 'summary'; }, () => {});
@@ -930,20 +908,19 @@ test("a tool result's summary sees the raw call it answers, paired in order thro
   try {
     memory.append('user', long('please read two files'));
     memory.append('tool', long('read {"path":"a.ts"}'));
-    memory.append('tool', long('bash {"command":"ls"}'));
+    memory.append('tool', 'bash {"command":"ls"}');
     memory.append('echo', long('read: contents of a'));
     memory.append('echo', long('bash: listing'));
     memory.append('tool', long('edit {"path":"b.ts"}'));
     memory.append('echo', long('Agent error: overloaded'));
     await memory.settle(AbortSignal.timeout(5000), 'tree');
-    const leaf = (i: number) => calls.find(c => c.part.l === 0 && c.part.i === i)!;
-    assert.deepEqual([0, 1, 2, 5].map(i => leaf(i).call), [undefined, undefined, undefined, undefined]);
-    assert.equal(leaf(6).call, undefined);
-    assert.deepEqual([leaf(3).call?.i, leaf(4).call?.i], [1, 2]);
-    const task = compaction(leaf(4));
-    assert.match(task, /message 4 answers \(message 2,[^]*<call>\ntool: bash \{"command":"ls"\}[^]*<\/call>\n<input>\necho: bash: listing/);
-    assert.doesNotMatch(compaction(leaf(1)), /<call>/);
-    assert.doesNotMatch(leaf(4).context, /tool: bash/);
+    assert.deepEqual(calls.filter(c => !c.part.l).map(c => c.part.i), [0], 'no tool or result asks the compactor');
+    const line = (i: number) => memory.summary({ l: 0, i })!;
+    assert.match(line(1), /^tool: read \{"path":"a\.ts"\} x[^]*characters omitted; head and tail retained/);
+    assert.match(line(3), /^echo: read \{"path":"a\.ts"\} x+ -> read: contents of a x/, 'a long call is cut, so the result keeps the rest of the line');
+    assert.match(line(4), /^echo: bash \{"command":"ls"\} -> bash: listing x/, 'a short call is its own line');
+    assert.match(line(6), /^echo: Agent error: overloaded x/, 'a result naming no call it answers keeps its own head');
+    assert.ok([1, 3, 4, 5, 6].every(i => bytes(line(i)) <= NODE), 'each line fits the view');
   } finally { await memory.close(); removeDir(dir); }
 });
 

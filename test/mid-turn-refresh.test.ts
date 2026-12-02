@@ -121,7 +121,9 @@ test('a turn past its threshold is sent as the refreshed view, its task verbatim
     assert.ok(first.endsWith(task) && !first.includes(TURN_REFRESHED));
     assert.ok(refreshed.includes(`\n\n${task}`) && refreshed.endsWith(TURN_REFRESHED), 'the task stays verbatim, then the note');
     const view = refreshed.slice(0, refreshed.indexOf('</chat>'));
-    assert.ok(view.includes('|tool: zoom {"id":0,"n":1}') && view.includes('2+1|Summary.'), 'the moved steps are view lines');
+    assert.match(view, /^\d+\+\d+\|Summary\.$/m, 'the task line, summarized');
+    assert.match(view, /^\d+\+\d+\|tool: zoom \{"id":0,"n":1\}$/m, 'the tool call is its own line');
+    assert.match(view, /^\d+\+\d+\|echo: zoom \{"id":0,"n":1\} -> /m, 'the result is its own line, naming the call');
     const ids = captured.map(c => c.messages.flatMap(m => m.role === 'assistant' ? m.content.flatMap(b => b.type === 'toolCall' ? [b.id] : []) : []).join(' '));
     assert.deepEqual([ids[4], ids[8]], ['zoom-4', 'zoom-8']);
     const main = join(dir, 'profiles', 'fixture', 'main');

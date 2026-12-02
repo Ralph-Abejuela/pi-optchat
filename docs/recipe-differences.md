@@ -16,7 +16,7 @@ The README has the summary table. This page has the detail: what changed in each
   - its value list reworded so the size limit is a ceiling rather than a target: bare approvals are recorded as the decision they made, lines don't narrate what wasn't seen yet, and a tool result is described by what its output shows rather than by a cause guessed from an exit code or an empty match. An A/B found less filler and no recall loss (#129).
 - **Compaction task and "Too long" retry.** The recipe's, verbatim, with a 512-dash ruler for the size.
 - **Compactor instructions.** Unlike the recipe, the compactor doesn't get your instructions: an A/B found they added nothing (#112).
-- **Tool results.** A tool result's leaf summary also gets the raw tool call it answers, as a `<call>` block of context (#153 A/B: recall 3.88 → 4.22).
+- **Tool results.** A tool call and its result are their own line without the model: the call, then `->`, then the result's head and tail, in the 512-byte line. A result keeps the call it answers (#153 A/B: recall 3.88 → 4.22 with the model's line), and the call gets at most 160 bytes of it so the result keeps the rest. 93% of a log's messages are these two kinds, so this is where most of the compactor's requests went.
 - **Images.** A message's leaf summary gets the images it names after the task, each after its `[image <name>]`, with one sentence asking it to say what matters in each and keep each `[image <name>]`; such a message is summarized even when short, and its line may be longer than its source. A zoom's page doesn't send its images again. A model without image input gets none, and a provider that rejects them is asked once more by name only. Merges stay text. An A/B (Sonnet 5.5, 18 chats) kept image facts in 100% of leaves and 97% of roots, against 0% and 1% without, for about 1¢ an image.
 - **Subagent prompt.** The original's, plus a closing note on time: report progress on long tasks with `tell_parent`, and say so before waiting on something slow, so the main agent can go on.
 
@@ -28,11 +28,11 @@ The README has the summary table. This page has the detail: what changed in each
 
 ## Compaction view and scheduling
 
-Compactions get their own view, as in the 2026-10-08 revision: the memory view merged further, to between 16,000 and 32,000 bytes with the same sawtooth, ending at the line being built.
+Compactions get their own view, as in the 2026-10-08 revision: the memory view merged further, to between 16,000 and 32,000 bytes with the same sawtooth, ending at the line being built. A leaf doesn't get it: a long message's own text is enough to summarize it, and leaving the view out keeps a leaf's request small and lets several leaves share one request (up to 8, within 30ms, answers matched by their `id+n|` labels; a line the batch leaves out is asked for on its own). Pieces of the compaction still get its view, since the detail a merge has to keep may only be there.
 
-A message's summary starts once fewer than N lines before it are unsummarized, so up to N compactions run at once on one cached view (N is the **Summaries at once** setting, 8 by default). An import logs its messages the same way, waiting only while that many messages and due merges are unbuilt, so the merges keep up.
+A message's summary starts once fewer than N lines before it are unsummarized, so up to N compactions run at once (N is the **Summaries at once** setting, 8 by default). An import logs its messages the same way, waiting only while that many messages and due merges are unbuilt, so the merges keep up.
 
-Where the recipe ends a compaction's view at the first line not summarized yet, OptChat shows that line as a placeholder and keeps the lines after it. Cutting there also hid the short lines that follow, such as an echo's own tool call, and an A/B on real turns scored those summaries lower (#101).
+Where the recipe ends a compaction's view at the first line not summarized yet, OptChat shows that line as a placeholder and keeps the lines after it (#101: cutting there also hid the short lines that follow). A merge's children are always built before it starts, so a merge reads built lines; only a leaf that still sends a view (one naming an image) can meet a placeholder.
 
 ## Cache marks
 

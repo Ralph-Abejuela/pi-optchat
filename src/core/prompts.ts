@@ -154,6 +154,17 @@ of them from there too.
 ${source}
 </input>`;
 }
+export function compactionBatch(inputs: readonly { label: string; source: string }[]) {
+  return `Compaction: compress ${inputs.length} messages into one line each, at most 512 bytes each
+(about 70 words), the length of this ruler:
+${RULER}
+${inputs.map(({ label, source }) => `<input ${label}>
+${source}
+</input>`).join('\n')}
+Answer with one line per message, in this order, each starting with its own label and a bar,
+and nothing else:`;
+}
+
 /** Sent back when a compaction's line is over the limit; `cut` is the line truncated at the limit. */
 export const tooLong = (size: number, cut: string) => `Too long: your line is ${size} bytes, over the 512-byte limit. Write
 the whole line again for the same <input>, cutting just enough of the
