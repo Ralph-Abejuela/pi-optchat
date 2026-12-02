@@ -805,6 +805,28 @@ test('an interrupt continues with a steered /skill: message once, as the skill',
   } finally { await children.close(); removeDir(dir); }
 });
 
+test('a multi-skill message steered into a running subagent can be withdrawn and counts as delivered once read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-steer-multi-skill-'));
+  reviewSkill(dir);
+  mkdirSync(join(dir, '.pi', 'skills', 'design'), { recursive: true });
+  writeFileSync(join(dir, '.pi', 'skills', 'design', 'SKILL.md'), '---\nname: design\ndescription: Designs systems.\n---\nDESIGN_SKILL_BODY\n');
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'short tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    const msg = 'Use /skill:design and /skill:review here.';
+    await children.tell(id, msg, 'user');
+    assert.equal(children.withdraw(id), msg, 'taken back while still queued');
+    await until(() => !children.live(id)?.session.getSteeringMessages().length);
+    await children.tell(id, msg, 'user');
+    await until(() => reports.length === 1);
+    const allAsked = asked.flat().join('\n');
+    assert.ok(allAsked.includes('DESIGN_SKILL_BODY') && allAsked.includes('REVIEW_SKILL_BODY'), 'the agent got both skills');
+    assert.deepEqual(children.history.records.get(id)?.guidance.map(g => g.state), ['delivered']);
+  } finally { await children.close(); removeDir(dir); }
+});
+
 test('an interrupt during a tool call continues with the queued message, not a request the abort cancels', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-tool-interrupt-'));
   const reports: string[] = [];

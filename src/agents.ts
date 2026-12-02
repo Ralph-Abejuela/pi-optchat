@@ -10,12 +10,13 @@ import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { windowHandoff, CONNECTED, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
 import { memoryTools } from './tools.ts';
 import { searchTool } from './core/tools.ts';
-import { VIEW } from './core/memory.ts';
+import { isView, VIEW } from './core/memory.ts';
+import { expandSkills } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
-import { childInput } from './core/messages.ts';
+import { childInput, TASK_HEADER } from './core/messages.ts';
 import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { UsageLedger } from './usage.ts';
 import { fullChat, refreshFraction, textContent } from './transcript.ts';
@@ -134,6 +135,7 @@ const answering = (session: AgentSession) => new Promise<void>(resolve => {
 /** What a run interrupted with messages queued continues with: the user's interrupt, so windows show it as theirs. */
 export const INTERRUPTED = 'Interrupted by the user:\n\n';
 const interruptedWith = (texts: string[]) => `${INTERRUPTED}${texts.join('\n\n')}`;
+const TASK_ANCHOR = `\n</chat>${TASK_HEADER}`;
 
 /** Pi reads AGENTS.md/CLAUDE.md only at session start and /reload. Re-reading the files Pi loaded picks up edits each run and keeps
  * the session's own choices (`-nc`, its agent dir); a file that can't be read is skipped, as Pi does. A new file still needs /reload. */
@@ -349,6 +351,20 @@ export class Children {
       extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
         if (provider) pi.registerProvider(o.model.provider, provider);
+        // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
+        // For a child's first prompt (`<chat>...\n\nYour task:\n...`), only scan the task after `TASK_HEADER` so historical `/skill:` lines in `<chat>` aren't expanded.
+        pi.on('input', event => {
+          const onError = (path: string, error: unknown) => this.warn(`Could not read skill ${path}: ${String(error)}`);
+          if (isView(event.text)) {
+            const at = event.text.indexOf(TASK_ANCHOR);
+            if (at < 0) return { action: 'continue' };
+            const prefix = event.text.slice(0, at + TASK_ANCHOR.length), task = event.text.slice(at + TASK_ANCHOR.length);
+            const expanded = expandSkills(task, pi.getCommands(), { onError, expandLeading: true });
+            return expanded ? { action: 'transform', text: `${prefix}${expanded}` } : { action: 'continue' };
+          }
+          const expanded = expandSkills(event.text, pi.getCommands(), { onError });
+          return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
+        });
         // Same prompt as the main agent (AGENTS.md files, skills, cwd); only the OptChat preamble differs.
         // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
         pi.on('before_agent_start', event => {
@@ -682,7 +698,7 @@ export class Children {
       await live.requeueing; // Keeps the queue in the order messages were sent.
       if (live.info.state === 'running' && live.session.isStreaming && !live.interruption) {
         const sent = await this.steer(live, text);
-        if (sent !== undefined && sent !== text) guidance.sent = sent;
+        if (sent !== undefined && sent !== text) { guidance.sent = sent; this.save(live.info); }
       } else { live.pendingGuidance.push(guidance); live.wake?.(); } // Waiting, paused or being interrupted: this message starts its next turn.
     }
     catch (error) { guidance.state = 'undelivered'; this.save(live.info); throw error; }

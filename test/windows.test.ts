@@ -527,6 +527,41 @@ test('a connected window draws each reply with its tool results, the live turn, 
   }
 });
 
+test('a connected window expands mid-message and multi-skill inputs and shows them as typed in the chat', async () => {
+  const f = await fixture();
+  mkdirSync(join(f.dir, '.pi', 'skills', 'review'), { recursive: true });
+  writeFileSync(join(f.dir, '.pi', 'skills', 'review', 'SKILL.md'), '---\nname: review\ndescription: Reviews code.\n---\nREVIEW_SKILL_BODY\n');
+  mkdirSync(join(f.dir, '.pi', 'skills', 'design'), { recursive: true });
+  writeFileSync(join(f.dir, '.pi', 'skills', 'design', 'SKILL.md'), '---\nname: design\ndescription: Designs systems.\n---\nDESIGN_SKILL_BODY\n');
+  const oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = mkdtempSync(join(tmpdir(), 'optchat-home-'));
+  createProfile('skills-win');
+  const close = await serveWindows(profilePath('skills-win'), f.children, () => true, async text => { f.reports.push(text); });
+  const sent: { content: unknown; details?: { from?: string; turn?: unknown[] } }[] = [];
+  const pi = { registerMessageRenderer() {}, sendMessage: (m: typeof sent[number]) => { sent.push(m); } } as unknown as ExtensionAPI;
+  const ctx = { cwd: f.dir, shutdown() {}, ui: { setStatus() {}, notify() {}, setWorkingMessage() {}, setTitle() {},
+    onTerminalInput: () => () => {}, getEditorText: () => '', setEditorText() {}, setWidget() {} } } as unknown as ExtensionContext;
+  const window = await openConnectedWindow(pi, ctx, 'skills-win');
+  try {
+    await window.submit('Start with /skill:design and /skill:review.');
+    const id = [...f.children.history.records.keys()][0]; assert.ok(id);
+    await until(() => sent.some(m => m.details?.from === 'user' && m.content === 'Start with /skill:design and /skill:review.'));
+    const firstTurn = f.children.retained(id).find(m => m.role === 'user');
+    const firstText = textContent(firstTurn?.content);
+    assert.ok(firstText.includes('DESIGN_SKILL_BODY') && firstText.includes('REVIEW_SKILL_BODY'), 'initial task expands both skills');
+
+    await window.submit('Now apply /skill:review then /skill:design.');
+    await until(() => sent.some(m => m.details?.from === 'user' && m.content === 'Now apply /skill:review then /skill:design.'));
+    await until(() => f.children.history.records.get(id)?.guidance.at(-1)?.state === 'delivered');
+    const expanded = f.children.history.records.get(id)?.guidance.at(-1)?.sent ?? '';
+    assert.ok(expanded.includes('REVIEW_SKILL_BODY') && expanded.includes('DESIGN_SKILL_BODY'), 'steered/follow-up guidance expands both skills');
+  } finally {
+    window.close(); await close(); await f.close();
+    removeDir(process.env.OPTCHAT_HOME!);
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+  }
+});
+
 test('a connected window titles its tab: waiting, working, done, and disconnected', async () => {
   const f = await fixture();
   const oldHome = process.env.OPTCHAT_HOME;

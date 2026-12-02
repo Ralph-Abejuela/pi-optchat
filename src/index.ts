@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { parseArgs, parseSessionEntries, parseSkillBlock, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
+import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Memory } from './memory.ts';
 import { atomicWrite, storeFor } from './store.ts';
@@ -23,6 +23,7 @@ import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS, type 
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
+import { expandSkills, parseSkillBlocks } from './skills.ts';
 import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
 import { parseSelection, stageSelection } from './import/plan.ts';
@@ -471,7 +472,8 @@ export default function optchat(pi: ExtensionAPI) {
         try { await joinBusy(rpcWindow.profile, ctx); }
         catch (error) { ctx.ui.notify(errorText(error), 'error'); return { action: 'handled' }; }
       }
-      return { action: 'continue' };
+      const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
+      return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
     }
     if (remote) {
       try {
@@ -490,7 +492,8 @@ export default function optchat(pi: ExtensionAPI) {
       try { active.inbox.record(event.text, event.streamingBehavior !== undefined); }
       catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
     }
-    return { action: 'continue' };
+    const expanded = expandSkills(event.text, pi.getCommands(), { onError: (path, error) => ctx.ui.notify(`Could not read skill ${path}: ${errorText(error)}`, 'warning') });
+    return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
   });
   pi.on('agent_start', (_event, ctx) => { working = true; showTitle(ctx); });
   // Every run starts here, reports sent while Pi is idle too (Pi 1.2+).
@@ -536,9 +539,9 @@ export default function optchat(pi: ExtensionAPI) {
           if (logged === 0 && quiet(text) && receipts.get(run[at])?.startsWith(REPORT_RECEIPT)) ahead = at;
         } else {
           // The inbox journaled the typed input: match without image references or Pi's image notes.
-          const typed = typedText(message.content), skill = parseSkillBlock(typed.bare);
+          const typed = typedText(message.content), skills = parseSkillBlocks(typed.bare);
           let receipt = active.inbox.claim(typed.text) ?? active.inbox.claim(typed.bare)
-            ?? (skill ? active.inbox.claimSkill(skill.name, skill.userMessage) : undefined);
+            ?? (skills ? active.inbox.claimSkillBlocks(skills.names, skills.body) : undefined);
           if (!receipt) { active.inbox.record(text); receipt = active.inbox.claim(text); }
           if (receipt) receipts.set(message, receipt);
         }
